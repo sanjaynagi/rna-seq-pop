@@ -246,10 +246,21 @@ for (cont in contrasts){
   
   # perform DE with each comparison, using DESeq dataset (dds) from whole library
   cat("\n", glue("--- Running DESeq2 differential expression analysis on {cont} ---"), "\n")
+  # relevel so the control is the reference, allowing apeglm to shrink the case v control coefficient
+  dds$treatment = relevel(as.factor(dds$treatment), control)
   cds = nbinomWaldTest(dds)
   results = results(cds, contrast = c("treatment", case, control)) %>% as.data.frame() 
   results = results[order(results$padj),] #order by pvalue 
   results = results %>% rownames_to_column("GeneID") %>% dplyr::mutate("FC" = (2^log2FoldChange))
+
+  # shrunken log2 fold changes (apeglm), useful for ranking and visualising genes
+  coef_idx = 1 + match(case, levels(cds$treatment)[-1]) # intercept is the first coefficient
+  shrunk = lfcShrink(cds, coef = coef_idx, type = "apeglm") %>% 
+    as.data.frame() %>% 
+    rownames_to_column("GeneID") %>% 
+    dplyr::select(GeneID, "log2FoldChange_shrunk" = log2FoldChange, "lfcSE_shrunk" = lfcSE) %>% 
+    dplyr::mutate("FC_shrunk" = (2^log2FoldChange_shrunk))
+  results = left_join(results, shrunk, by = "GeneID")
     
   ### absolute difference
   #### Get rowsums of counts, grouping by case/control. Then get difference of counts and join with DE results
