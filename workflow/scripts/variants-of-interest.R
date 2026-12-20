@@ -148,93 +148,99 @@ for (i in seq_len(nrow(mutation_data))){
   has_base2 <- nzchar(base2) && base2 %in% c("A", "C", "G", "T")
   
   #### load allele balance data ####
-  allele_list = list()
+  sample_treatments <- setNames(metadata$treatment, samples)
+  allele_list <- vector("list", length(samples))
   # read data for each sample and subset to what we want
-  for (sample in samples){
+  for (s_idx in seq_along(samples)){
+    sample <- samples[[s_idx]]
     counts_path <- glue("results/variantAnalysis/variantsOfInterest/counts/{mut_id}/{sample}_allele_counts.tsv")
-    allele_list[[sample]] <- safe_read_counts(counts_path, mut$Location)
-    allele_list[[sample]]$sample = sample                                            #add sample column
-    allele_list[[sample]]$treatment = metadata$treatment[samples == sample]         #add treatment column
-    allele_list[[sample]]$mutation = m
-    allele_list[[sample]]$gene = mut$Gene
-    
-    cover = allele_list[[sample]] %>% select(A,C,G,T) %>% rowSums()
+    dt <- safe_read_counts(counts_path, mut$Location)
+    dt[, `:=`(
+      sample = sample,
+      treatment = sample_treatments[[sample]],
+      mutation = m,
+      gene = mut$Gene
+    )]
+
+    cover <- dt$A + dt$C + dt$G + dt$T
     if (has_base) {
-      allele_list[[sample]] = allele_list[[sample]] %>% mutate(!!propstring := ifelse(cover > 0, (!!sym(base))/cover, NA_real_))
+      dt[, (propstring) := ifelse(cover > 0, get(base) / cover, NA_real_)]
     } else {
       warning(glue("Mutation '{m}' has invalid ALT '{base}'. Setting frequency to NA."))
-      allele_list[[sample]] = allele_list[[sample]] %>% mutate(!!propstring := NA_real_)
+      dt[, (propstring) := NA_real_]
     }
-    
+
     if (has_base2){
-      allele_list[[sample]] = allele_list[[sample]] %>% mutate(!!propstring2 := ifelse(cover > 0, (!!sym(base2))/cover, NA_real_))
+      dt[, (propstring2) := ifelse(cover > 0, get(base2) / cover, NA_real_)]
     }
+    allele_list[[s_idx]] <- dt
   }
-  
-  # We have 24 separate dataframes in a list, bind them together into one big dataframe
+
+  # Bind all sample data.tables together into one data.table
   alleles = rbindlist(allele_list, fill = TRUE)
-  
-  # now lets calculate population means and lower and upper CIs
-  alleles_per_pop_list = list()
-  for (pop in unique(metadata$treatment)){
-    
-    alleles_per_pop = alleles %>% filter(treatment == pop) 
-    
-    sum_cov <- sum(alleles_per_pop$cov, na.rm = TRUE)
-    n_obs <- sum(alleles_per_pop$cov > 0, na.rm = TRUE)
-    pop_prop <- if (has_base && sum_cov > 0) sum(alleles_per_pop[, ..base], na.rm = TRUE) / sum_cov else NA_real_
-    error <- if (!is.na(pop_prop) && n_obs > 0) sqrt((pop_prop * (1 - pop_prop)) / n_obs) * 1.96 else NA_real_
-    lower <- if (!is.na(error)) pmax(pop_prop - error, 0) else NA_real_
-    upper <- if (!is.na(error)) pmin(pop_prop + error, 1) else NA_real_
-    
-    alleles_per_pop_list[[pop]] = alleles_per_pop %>% mutate(!!propstring := pop_prop, lowerCI = lower, upperCI = upper)
-    
-    if (has_base2){
-      pop_prop2 <- if (sum_cov > 0) sum(alleles_per_pop[, ..base2], na.rm = TRUE) / sum_cov else NA_real_
+
+  # Calculate population means and lower/upper CIs in a single grouped data.table pass
+  if (has_base2) {
+    mean_alleles <- alleles[, {
+      sum_cov <- sum(cov, na.rm = TRUE)
+      n_obs <- sum(cov > 0, na.rm = TRUE)
+      pop_prop <- if (has_base && sum_cov > 0) sum(get(base), na.rm = TRUE) / sum_cov else NA_real_
+      error <- if (!is.na(pop_prop) && n_obs > 0) sqrt((pop_prop * (1 - pop_prop)) / n_obs) * 1.96 else NA_real_
+      lower <- if (!is.na(error)) pmax(pop_prop - error, 0) else NA_real_
+      upper <- if (!is.na(error)) pmin(pop_prop + error, 1) else NA_real_
+
+      pop_prop2 <- if (sum_cov > 0) sum(get(base2), na.rm = TRUE) / sum_cov else NA_real_
       error2 <- if (!is.na(pop_prop2) && n_obs > 0) sqrt((pop_prop2 * (1 - pop_prop2)) / n_obs) * 1.96 else NA_real_
       lower2 <- if (!is.na(error2)) pmax(pop_prop2 - error2, 0) else NA_real_
       upper2 <- if (!is.na(error2)) pmin(pop_prop2 + error2, 1) else NA_real_
-      
-      alleles_per_pop_list[[pop]] = alleles_per_pop_list[[pop]] %>%
-        mutate(!!propstring2 := pop_prop2, lowerCI_2 = lower2, upperCI_2 = upper2)
-    }
-  }
-  
-  mean_alleles = rbindlist(alleles_per_pop_list, fill=TRUE)
-  
-  if (has_base2){
-    mean_alleles = mean_alleles %>%
-      group_by(chrom, pos, ref, mutation, treatment, gene) %>%
-      summarise(
-        cov_mean = mean(cov, na.rm = TRUE),
-        A_mean = mean(A, na.rm = TRUE),
-        C_mean = mean(C, na.rm = TRUE),
-        G_mean = mean(G, na.rm = TRUE),
-        T_mean = mean(T, na.rm = TRUE),
-        lowerCI = first_or_na(lowerCI),
-        upperCI = first_or_na(upperCI),
-        prop_value = first_or_na(!!sym(propstring)),
-        prop_value_2 = first_or_na(!!sym(propstring2)),
-        lowerCI_2 = first_or_na(lowerCI_2),
-        upperCI_2 = first_or_na(upperCI_2),
-        .groups = "drop"
+
+      .(
+        cov = cov, A = A, C = C, G = G, T = T,
+        chrom = chrom, pos = pos, ref = ref, mutation = mutation, gene = gene,
+        lowerCI = lower, upperCI = upper, prop_value = pop_prop,
+        prop_value_2 = pop_prop2, lowerCI_2 = lower2, upperCI_2 = upper2
       )
-    mean_alleles <- mean_alleles %>% rename(!!propstring := prop_value, !!propstring2 := prop_value_2)
+    }, by = treatment]
+    mean_alleles <- mean_alleles[, .(
+      cov_mean = mean(cov, na.rm = TRUE),
+      A_mean = mean(A, na.rm = TRUE),
+      C_mean = mean(C, na.rm = TRUE),
+      G_mean = mean(G, na.rm = TRUE),
+      T_mean = mean(T, na.rm = TRUE),
+      lowerCI = first_or_na(lowerCI),
+      upperCI = first_or_na(upperCI),
+      prop_value = first_or_na(prop_value),
+      prop_value_2 = first_or_na(prop_value_2),
+      lowerCI_2 = first_or_na(lowerCI_2),
+      upperCI_2 = first_or_na(upperCI_2)
+    ), by = .(chrom, pos, ref, mutation, treatment, gene)]
+    setnames(mean_alleles, c("prop_value", "prop_value_2"), c(propstring, propstring2))
   } else {
-    mean_alleles = mean_alleles %>%
-      group_by(chrom, pos, ref, mutation, treatment, gene) %>%
-      summarise(
-        cov_mean = mean(cov, na.rm = TRUE),
-        A_mean = mean(A, na.rm = TRUE),
-        C_mean = mean(C, na.rm = TRUE),
-        G_mean = mean(G, na.rm = TRUE),
-        T_mean = mean(T, na.rm = TRUE),
-        lowerCI = first_or_na(lowerCI),
-        upperCI = first_or_na(upperCI),
-        prop_value = first_or_na(!!sym(propstring)),
-        .groups = "drop"
+    mean_alleles <- alleles[, {
+      sum_cov <- sum(cov, na.rm = TRUE)
+      n_obs <- sum(cov > 0, na.rm = TRUE)
+      pop_prop <- if (has_base && sum_cov > 0) sum(get(base), na.rm = TRUE) / sum_cov else NA_real_
+      error <- if (!is.na(pop_prop) && n_obs > 0) sqrt((pop_prop * (1 - pop_prop)) / n_obs) * 1.96 else NA_real_
+      lower <- if (!is.na(error)) pmax(pop_prop - error, 0) else NA_real_
+      upper <- if (!is.na(error)) pmin(pop_prop + error, 1) else NA_real_
+
+      .(
+        cov = cov, A = A, C = C, G = G, T = T,
+        chrom = chrom, pos = pos, ref = ref, mutation = mutation, gene = gene,
+        lowerCI = lower, upperCI = upper, prop_value = pop_prop
       )
-    mean_alleles <- mean_alleles %>% rename(!!propstring := prop_value)
+    }, by = treatment]
+    mean_alleles <- mean_alleles[, .(
+      cov_mean = mean(cov, na.rm = TRUE),
+      A_mean = mean(A, na.rm = TRUE),
+      C_mean = mean(C, na.rm = TRUE),
+      G_mean = mean(G, na.rm = TRUE),
+      T_mean = mean(T, na.rm = TRUE),
+      lowerCI = first_or_na(lowerCI),
+      upperCI = first_or_na(upperCI),
+      prop_value = first_or_na(prop_value)
+    ), by = .(chrom, pos, ref, mutation, treatment, gene)]
+    setnames(mean_alleles, "prop_value", propstring)
   }
   
   fwrite(alleles, glue("results/variantAnalysis/variantsOfInterest/csvs/{mut_id}_alleleBalance.csv"))

@@ -36,10 +36,7 @@ gene_names = pd.read_csv(snakemake.input['geneNames'], sep="\t").drop(columns=['
 
 ### main ####
 # Read in list of contrasts
-comparisons = pd.DataFrame(snakemake.params['DEcontrasts'], columns=['contrast'])
-comparisons = comparisons.contrast.str.split("_", expand=True)
-comparisons.columns = ['sus', 'res']
-comparisons = [list(row) for i,row in comparisons.iterrows()]
+comparisons = [c.split("_") for c in snakemake.params['DEcontrasts']]
 
 print(f"The pairwise comparisons for Fst are {comparisons}")
 
@@ -59,164 +56,119 @@ for contig in contigs:
                                                                samples=metadata,
                                                                ploidy=ploidy,
                                                                qualflt=30,
-                                                               missingfltprop=missingprop)
+                                                               missingfltprop=missingprop,
+                                                               need_snpeff=False)
     # subset gff to appropriate contig
     genes = gff[gff.seqid == contig].sort_values('start').reset_index(drop=True)
 
     ### Average Fst, pbs, tajima d for each gene
-    fst_per_comp = {}
-    fst_per_gene = {}
-    pbs_per_gene = {}
-    pbs_per_comp = {}
-    tajd_per_pop = {}
-    tajd_per_gene = {}
-    gdiv_per_pop = {}
-    gdiv_per_gene = {}
-    se_per_comp = {}
-    se_per_gene = {}
-    dxy_per_comp = {}
-    dxy_per_gene = {}
-    pos_dict = {}
-    n_dict = {}
+    pos_arr = np.asarray(pos)
+    gene_ids = genes['ID'].to_numpy()
+    gene_starts = genes['start'].to_numpy()
+    gene_ends = genes['end'].to_numpy()
+    los = np.searchsorted(pos_arr, gene_starts, side='left')
+    his = np.searchsorted(pos_arr, gene_ends, side='right')
+
+    comp_names = [f"{c1}_{c2}" for c1, c2 in comparisons]
+    pbs_tuples = [pbscomp.split("_") for pbscomp in pbscomps] if pbs is True else []
+
+    retained_ids = []
+    n_list = []
+    mid_list = []
+    fst_cols = {name: [] for name in comp_names}
+    se_cols = {name: [] for name in comp_names}
+    dxy_cols = {name: [] for name in comp_names}
+    tajd_cols = {subpop: [] for subpop in subpops}
+    gdiv_cols = {subpop: [] for subpop in subpops}
+    pbs_cols = {pbscomp: [] for pbscomp in pbscomps} if pbs is True else {}
 
     # loop through each gene and calculate fst, pbs, tajimas d, or sequence diversity for each comparison
-    for i, gene in genes.iterrows():
-        ID = gene.ID
-        # locate_ranges() to get a boolean, needed as locate_range() will throw errors if no snps found in gene
-        gene_bool = pos.locate_ranges([gene['start']], [gene['end']], strict=False)
-        nsnps = gene_bool.sum()
+    for ID, start, end, lo, hi in zip(gene_ids, gene_starts, gene_ends, los, his):
+        nsnps = int(hi - lo)
 
-        # if there are less than 3 snps in this gene then skip to next in loop
+        # if there are less than 2 snps in this gene then skip to next in loop
         if nsnps < 2:
             continue
 
-        # store number of snps per gene
-        n_dict[ID] = nsnps
-        # store midpoint positions of gene
-        pos_dict[ID] = (gene['start'] + gene['end'])/2
+        retained_ids.append(ID)
+        n_list.append(nsnps)
+        mid_list.append((start + end) / 2)
+
+        genepos = pos[lo:hi]
 
         # fst and dxy per gene between each comparison
-        for comp1,comp2 in comparisons:
-            name = comp1 + "_" + comp2
-            ac1 = acsubpops[comp1].compress(gene_bool, axis=0)
-            ac2 = acsubpops[comp2].compress(gene_bool, axis=0)
+        for (comp1, comp2), name in zip(comparisons, comp_names):
+            ac1 = acsubpops[comp1][lo:hi]
+            ac2 = acsubpops[comp2][lo:hi]
 
-            fst_per_comp[name], se_per_comp[name],_,_= allel.average_hudson_fst(ac1, ac2, blen=1)
-            
-            dxy_per_comp[name] = allel.sequence_divergence(pos[gene_bool], ac1, ac2)
+            fst_val, se_val, _, _ = allel.average_hudson_fst(ac1, ac2, blen=1)
+            fst_cols[name].append(fst_val)
+            se_cols[name].append(se_val)
+            dxy_cols[name].append(allel.sequence_divergence(genepos, ac1, ac2))
 
         # tajimas d and sequence diversity per gene for each subpop(i.e treatment)
         for subpop in subpops:
-            ac = acsubpops[subpop].compress(gene_bool)
-            genepos = pos[gene_bool]
-            tajd_per_pop[subpop] = allel.tajima_d(ac=ac, pos=genepos)
-            gdiv_per_pop[subpop] = allel.sequence_diversity(ac=ac, pos=genepos)
+            ac = acsubpops[subpop][lo:hi]
+            tajd_cols[subpop].append(allel.tajima_d(ac=ac, pos=genepos))
+            gdiv_cols[subpop].append(allel.sequence_diversity(ac=ac, pos=genepos))
 
         # pbs for each gene for each pbc comparison as defined in config.yaml
         if pbs is True:
-            for pbscomp in pbscomps:
-                pop1, pop2, outpop = pbscomp.split("_")
-                pbs_per_comp[pbscomp],se,_,_ = rnaseqpop.mean_pbs(acsubpops[pop1].compress(gene_bool, axis=0),
-                                          acsubpops[pop2].compress(gene_bool, axis=0),
-                                          acsubpops[outpop].compress(gene_bool, axis=0),
-                                                     window_size=1,
-                                                    normalise=True)
-        # store inner dict in outer dicts
-        fst_per_gene[ID] = dict(fst_per_comp)
-        se_per_gene[ID] = dict(se_per_comp)
-        if pbs is True : pbs_per_gene[ID] = dict(pbs_per_comp)
-        tajd_per_gene[ID] = dict(tajd_per_pop)
-        gdiv_per_gene[ID] = dict(gdiv_per_pop)
-        dxy_per_gene[ID] = dict(dxy_per_comp)
-
-    #reverse the dicts so the comparisons/subpops are on the outer dict
-    fst_per_gene = rnaseqpop.flip_dict(fst_per_gene)
-    se_per_gene = rnaseqpop.flip_dict(se_per_gene)
-    if pbs is True : pbs_per_gene = rnaseqpop.flip_dict(pbs_per_gene)
-    tajd_per_gene = rnaseqpop.flip_dict(tajd_per_gene)
-    gdiv_per_gene = rnaseqpop.flip_dict(gdiv_per_gene)
-    dxy_per_gene = rnaseqpop.flip_dict(dxy_per_gene)
+            for pbscomp, (pop1, pop2, outpop) in zip(pbscomps, pbs_tuples):
+                pbs_val, _, _, _ = rnaseqpop.mean_pbs(
+                    acsubpops[pop1][lo:hi],
+                    acsubpops[pop2][lo:hi],
+                    acsubpops[outpop][lo:hi],
+                    window_size=1,
+                    normalise=True,
+                )
+                pbs_cols[pbscomp].append(pbs_val)
 
     print(f"Chromosome {contig} complete...\n")
-    for comp1,comp2 in comparisons:
-        name = comp1 + "_" + comp2
-        a = np.array(list(fst_per_gene[name].values()))
+    for name in comp_names:
+        a = np.asarray(fst_cols[name], dtype=float)
         print(f"Overall Fst (averaged across genes) for chromosome {contig} between {name} is {np.nanmean(a)}")
 
-    # Make dataframe of number of snps per gene (that pass quality and missingness filters)
-    ndf = pd.DataFrame.from_dict(n_dict, orient='index').reset_index(drop=False)
-    ndf.columns = ['GeneID', 'nSNPs']
+    # Build per-statistic DataFrames directly without chained outer merges
+    ndf = pd.DataFrame({'GeneID': retained_ids, 'nSNPs': n_list})
+    posdf = pd.DataFrame({'GeneID': retained_ids, 'Gene_midpoint': mid_list})
 
-    # Make dataframe of midpoints of each gene
-    posdf = pd.DataFrame.from_dict(pos_dict, orient='index').reset_index(drop=False)
-    posdf.columns = ['GeneID', 'Gene_midpoint']
-
-    # Make dataframe of fst for each comparison
-    fst_dfs = {}
-    se_dfs = {}
-    dxy_dfs = {}
-    for comp1,comp2 in comparisons:
-        name = comp1 + "_" + comp2
-        fst_df = pd.DataFrame.from_dict(fst_per_gene[name], orient='index').reset_index(drop=False)
-        fst_df.columns = ['GeneID', (name + '_zFst')]
-        fst_dfs[name] = fst_df
-
-        se_df = pd.DataFrame.from_dict(se_per_gene[name], orient='index').reset_index(drop=False)
-        se_df.columns = ['GeneID', (name + '_SE')]
-        se_dfs[name] = se_df
-
-        dxy_df = pd.DataFrame.from_dict(dxy_per_gene[name], orient='index').reset_index(drop=False)
-        dxy_df.columns = ['GeneID', (name + '_dxy')]
-        dxy_dfs[name] = dxy_df
-
-
-    my_reduce = partial(pd.merge, on='GeneID', how='outer')
-    fst_allcomparisons = reduce(my_reduce, fst_dfs.values())
-    se_allcomparisons = reduce(my_reduce, se_dfs.values())
-    fst_allcomparisons = reduce(my_reduce, [fst_allcomparisons, se_allcomparisons])
+    fst_data = {'GeneID': retained_ids}
+    dxy_data = {'GeneID': retained_ids}
+    for name in comp_names:
+        fst_data[f"{name}_zFst"] = fst_cols[name]
+        dxy_data[f"{name}_dxy"] = dxy_cols[name]
+    for name in comp_names:
+        fst_data[f"{name}_SE"] = se_cols[name]
+    fst_allcomparisons = pd.DataFrame(fst_data)
     fst_allcomparisons['contig'] = contig
-    dxy_allcomparisons = reduce(my_reduce, dxy_dfs.values())
+    dxy_allcomparisons = pd.DataFrame(dxy_data)
     dxy_allcomparisons['contig'] = contig
 
-    tajd_dfs = {}
-    gdiv_dfs = {}
-    # Store sequence diversity and tajimas d for each gene and each subpop
+    tajd_data = {'GeneID': retained_ids}
+    gdiv_data = {'GeneID': retained_ids}
     for subpop in subpops:
-        tajd_df = pd.DataFrame.from_dict(tajd_per_gene[subpop], orient='index').reset_index(drop=False)
-        tajd_df.columns = ['GeneID', (subpop+"_Tajima_d")]
-        tajd_dfs[subpop] = tajd_df
-        gdiv_df = pd.DataFrame.from_dict(gdiv_per_gene[subpop], orient='index').reset_index(drop=False)
-        gdiv_df.columns = ['GeneID', (subpop+"_SeqDiv")]
-        gdiv_dfs[subpop] = gdiv_df
-
-    # Combine tajimas d and sequence diversity for each sample
-    tajdall = reduce(my_reduce, tajd_dfs.values())
-    gdivall = reduce(my_reduce, gdiv_dfs.values())
+        tajd_data[f"{subpop}_Tajima_d"] = tajd_cols[subpop]
+        gdiv_data[f"{subpop}_SeqDiv"] = gdiv_cols[subpop]
+    tajdall = pd.DataFrame(tajd_data)
+    gdivall = pd.DataFrame(gdiv_data)
     tajdall['contig'] = contig
     gdivall['contig'] = contig
 
     if pbs is True:
-        # PBS store as dataframes 
-        pbs_dfs = {}
+        pbs_data = {'GeneID': retained_ids}
         for pbscomp in pbscomps:
-            pbs_df = pd.DataFrame.from_dict(pbs_per_gene[pbscomp], orient='index').reset_index(drop=False)
-            pbs_df.columns = ['GeneID', (pbscomp+"PBS")]
-            pbs_dfs[pbscomp] = pbs_df
-
-        pbs_allcomparisons = reduce(my_reduce, pbs_dfs.values())
+            pbs_data[f"{pbscomp}PBS"] = pbs_cols[pbscomp]
+        pbs_allcomparisons = pd.DataFrame(pbs_data)
         pbs_allcomparisons['contig'] = contig
 
-    fstbychrom[contig] = reduce(lambda left, right: pd.merge(left,right, on=['GeneID'],
-                                                how='inner'), [fst_allcomparisons, gene_names, ndf, posdf])
-    tajdbychrom[contig] = reduce(lambda left, right: pd.merge(left,right, on=['GeneID'],
-                                                how='inner'), [tajdall, gene_names, ndf,posdf])
-    gdivbychrom[contig] = reduce(lambda left, right: pd.merge(left,right, on=['GeneID'],
-                                                how='inner'), [gdivall, gene_names, ndf, posdf])
-    dxybychrom[contig] = reduce(lambda left, right: pd.merge(left, right, on=['GeneID'],
-                                                how='inner'), [dxy_allcomparisons, gene_names, ndf, posdf])
+    common_meta = gene_names.merge(ndf, on='GeneID', how='inner').merge(posdf, on='GeneID', how='inner')
+    fstbychrom[contig] = fst_allcomparisons.merge(common_meta, on='GeneID', how='inner')
+    tajdbychrom[contig] = tajdall.merge(common_meta, on='GeneID', how='inner')
+    gdivbychrom[contig] = gdivall.merge(common_meta, on='GeneID', how='inner')
+    dxybychrom[contig] = dxy_allcomparisons.merge(common_meta, on='GeneID', how='inner')
     if pbs is True:
-        pbsbychrom[contig] = reduce(lambda left,right: pd.merge(left,right,on=['GeneID'],
-                                                    how='inner'), [pbs_allcomparisons, gene_names, ndf, posdf])
+        pbsbychrom[contig] = pbs_allcomparisons.merge(common_meta, on='GeneID', how='inner')
     
 
 ## Concatenate chromosome dfs to one big data frame and remove duplicates
