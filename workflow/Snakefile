@@ -30,7 +30,7 @@ if config['VariantsOfInterest']['activate']:
     )
     include: "rules/variants-of-interest.smk"
 
-welcome(version="v2.3.0")
+welcome(version="v2.4.0")
 
 include: "rules/qc.smk"
 include: "rules/diffexp.smk"
