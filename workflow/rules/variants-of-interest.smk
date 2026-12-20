@@ -1,27 +1,52 @@
-rule mpileup_variants_of_interest:
+rule voi_regions_bed:
     """
-    Get allele count tables of variants of choice (specified in config file ("IRmutations.tsv"))
+    Create a deduplicated BED file of all Variants of Interest regions for batched mpileup
     """
     input:
-        bam="results/alignments/{sample}.star.bam" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam",
-        idx="results/alignments/{sample}.star.bam.bai" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam.bai",
+        mutations=config["VariantsOfInterest"]["path"],
     output:
-        "results/variantAnalysis/variantsOfInterest/counts/{mut_id}/{sample}_allele_counts.tsv",
+        bed=temp("results/variantAnalysis/variantsOfInterest/voi_regions.bed"),
     conda:
         "../envs/variants.yaml"
     priority: 10
     log:
-        "logs/variantsOfInterestMpileup/{sample}_{mut_id}.log",
+        "logs/variantsOfInterestRegionsBed.log",
     params:
-        region=lambda wildcards: mutationData[
-            mutationData.mutID == wildcards.mut_id
-        ].Location.iloc[0],
-        ref=config["reference"]["genome"].rstrip(".gz"),
         basedir=workflow.basedir,
     shell:
         """
-        samtools mpileup {input.bam} -r {params.region} -f {params.ref} 2> {log} | 
-        python {params.basedir}/scripts/base-parser.py > {output} 2>> {log}
+        python {params.basedir}/scripts/split-voi-mpileup.py --mutations {input.mutations} --write-bed {output.bed} 2> {log}
+        """
+
+
+rule mpileup_variants_of_interest:
+    """
+    Get allele count tables for all variants of choice in a single mpileup pass per sample
+    """
+    input:
+        bam="results/alignments/{sample}.star.bam" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam",
+        idx="results/alignments/{sample}.star.bam.bai" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam.bai",
+        bed="results/variantAnalysis/variantsOfInterest/voi_regions.bed",
+        mutations=config["VariantsOfInterest"]["path"],
+    output:
+        expand(
+            "results/variantAnalysis/variantsOfInterest/counts/{mut_id}/{{sample}}_allele_counts.tsv",
+            mut_id=mutationData.mutID,
+        ),
+    conda:
+        "../envs/variants.yaml"
+    priority: 10
+    log:
+        "logs/variantsOfInterestMpileup/{sample}.log",
+    params:
+        ref=config["reference"]["genome"].rstrip(".gz"),
+        basedir=workflow.basedir,
+        outdir="results/variantAnalysis/variantsOfInterest/counts",
+    shell:
+        """
+        samtools mpileup {input.bam} -l {input.bed} -f {params.ref} 2> {log} |
+        python {params.basedir}/scripts/base-parser.py 2>> {log} |
+        python {params.basedir}/scripts/split-voi-mpileup.py --mutations {input.mutations} --sample {wildcards.sample} --outdir {params.outdir} 2>> {log}
         """
 
 

@@ -29,7 +29,8 @@ rule hisat2_align:
         ),
         idx="resources/reference/ht2index/.complete",
     output:
-        "results/alignments/{sample}.hisat2.bam",
+        bam="results/alignments/{sample}.hisat2.bam",
+        bai="results/alignments/{sample}.hisat2.bam.bai",
     log:
         align="logs/HISAT2/{sample}_align.log",
         sort="logs/samtoolsSort/{sample}.log",
@@ -39,12 +40,14 @@ rule hisat2_align:
         readflags=lambda wildcards: get_fastqs(wildcards=wildcards, rules="hisat2_align"),
         extra="--dta -q --rg-id {sample} --rg SM:{sample} --rg PL:ILLUMINA --new-summary",
         idx="resources/reference/ht2index/idx",
-        samblaster="" if config['fastq']['paired'] is True else "--ignoreUnmated"
+        samblaster="" if config['fastq']['paired'] is True else "--ignoreUnmated",
+        align_threads=lambda w, threads: max(1, threads - max(1, threads // 4)),
+        sort_threads=lambda w, threads: max(1, threads // 4),
     threads: 12
     shell:
         """
-        hisat2 {params.extra} --threads {threads} -x {params.idx} {params.readflags} 2> {log.align} | 
-        samblaster {params.samblaster} 2> {log.sort} | samtools sort -@{threads} - -o {output} 2>> {log.sort}
+        hisat2 {params.extra} --threads {params.align_threads} -x {params.idx} {params.readflags} 2> {log.align} | 
+        samblaster {params.samblaster} 2> {log.sort} | samtools sort -@{params.sort_threads} --write-index -o {output.bam}##idx##{output.bai} - 2>> {log.sort}
         """
 
 
@@ -155,24 +158,24 @@ rule variant_calling_freebayes:
     shell:
         "freebayes -f {input.ref} -t {input.regions} --ploidy {params.ploidy} --populations {input.pops} --pooled-discrete --use-best-n-alleles 5 --min-alternate-fraction 0.05 -L {input.samples} > {output} 2> {log}"
 
-chunks = np.arange(1, config["VariantAnalysis"]["chunks"])
+if config["pipeline"] != "parabricks":
 
-rule concat_vcfs:
-    """
-    Concatenate VCFs together
-    """
-    input:
-        calls=expand(
-            "results/variantAnalysis/vcfs/freebayes/{{contig}}/variants.{i}.vcf",
-            i=chunks,
-        ),
-    output:
-        temp("results/variantAnalysis/vcfs/freebayes/variants.{contig}.vcf"),
-    log:
-        "logs/ConcatVCFs/{contig}.log",
-    conda:
-        "../envs/variants.yaml"
-    threads: 4
-    shell:
-        "bcftools concat {input.calls} | vcfuniq > {output} 2> {log}"
+    rule concat_vcfs:
+        """
+        Concatenate VCF chunks, deduplicate, and restrict to SNPs in a single streaming pipeline
+        """
+        input:
+            calls=expand(
+                "results/variantAnalysis/vcfs/freebayes/{{contig}}/variants.{i}.vcf",
+                i=chunks,
+            ),
+        output:
+            temp("results/variantAnalysis/vcfs/variants.{contig}.vcf"),
+        log:
+            "logs/ConcatVCFs/{contig}.log",
+        conda:
+            "../envs/variants.yaml"
+        threads: 4
+        shell:
+            "(bcftools concat --threads {threads} {input.calls} | vcfuniq | bcftools view -v snps --threads {threads} -Ov -o {output}) 2> {log}"
 

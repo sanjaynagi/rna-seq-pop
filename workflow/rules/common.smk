@@ -24,7 +24,8 @@ def get_fastqs(wildcards, rules=None):
     If there are more than one wildcard (aka, sample), only return one fastq file
     If the rule is hisat2_align, then return the fastqs with -1 and -2 flags
     """
-    metadata = load_metadata(config["metadata"])
+    # Reuse globally loaded metadata from Snakefile instead of re-reading from disk
+    meta = metadata
     
     if config['fastq']['paired'] == True:
         fastq_cols = ['fq1', 'fq2']
@@ -34,10 +35,10 @@ def get_fastqs(wildcards, rules=None):
     if config["QualityControl"]["fastp-trim"]["activate"] == True:
         if rules in ["kallisto_quant", "hisat2_align", "hisat2_align_input"]:
             for i, col in enumerate(fastq_cols):
-                metadata = metadata.assign(**{col: f"resources/reads/trimmed/" + metadata["sampleID"] + f"_{i+1}.fastq.gz"})     
-            metadata = metadata.set_index("sampleID")
+                meta = meta.assign(**{col: f"resources/reads/trimmed/" + meta["sampleID"] + f"_{i+1}.fastq.gz"})     
+            meta = meta.set_index("sampleID")
             
-            u = metadata.loc[wildcards.sample, fastq_cols].dropna()
+            u = meta.loc[wildcards.sample, fastq_cols].dropna()
             if rules == "hisat2_align":
                 return [f"-1 {u.fq1} -2 {u.fq2}"] if config['fastq']['paired'] == True else f"-U {u.fq1}"
             else:
@@ -45,20 +46,20 @@ def get_fastqs(wildcards, rules=None):
 
     if config["fastq"]["auto"]:
         for i, col in enumerate(fastq_cols):
-            metadata = metadata.assign(**{col: f"resources/reads/" + metadata["sampleID"] + f"_{i+1}.fastq.gz"})     
-        metadata = metadata.set_index("sampleID")
+            meta = meta.assign(**{col: f"resources/reads/" + meta["sampleID"] + f"_{i+1}.fastq.gz"})     
+        meta = meta.set_index("sampleID")
     else:
         assert (
-            "fq1" in metadata.columns
+            "fq1" in meta.columns
         ), f"The fq1 column in the metadata does not seem to exist. Please create one, or use the 'auto' option and name the fastq files as specified in the config/README.md"
         if config['fastq']['paired']:
             assert (
-                "fq2" in metadata.columns
+                "fq2" in meta.columns
             ), f"The fq2 column in the metadata does not seem to exist. Please create one, or use the 'auto' option and name the fastq files as specified in the config/README.md"
     
-        metadata = metadata.set_index("sampleID")
+        meta = meta.set_index("sampleID")
 
-    u = metadata.loc[wildcards.sample, fastq_cols].dropna()
+    u = meta.loc[wildcards.sample, fastq_cols].dropna()
     if rules == "hisat2_align":
         return [f"-1 {u.fq1} -2 {u.fq2}"] if config['fastq']['paired'] == True else f"-U {u.fq1}"
     else:
@@ -88,14 +89,7 @@ def rnaseqpop_outputs(wildcards):
 
     # QC & Coverage
     if config["QualityControl"]["multiqc"]['activate']:
-        wanted_input.extend(
-            expand(
-                [
-                    "results/qc/multiQC.html",
-                ],
-                sample=samples,
-            )
-        )
+        wanted_input.append("results/qc/multiQC.html")
 
     if config["QualityControl"]['fastp-trim']["activate"]:
         if config['fastq']['paired'] == True:
@@ -186,14 +180,10 @@ def rnaseqpop_outputs(wildcards):
 
         if config["VariantAnalysis"]["karyotype"]["activate"]:
             wanted_input.extend(
-                expand(
-                    [
-                        "results/karyotype/karyotypes.tsv",
-                        "results/karyotype/karyotype_heatmap.png",
-                    ],
-                    karyo=config["VariantAnalysis"]["karyotype"]["inversions"],
-                    dataset=config["dataset"],
-                )
+                [
+                    "results/karyotype/karyotypes.tsv",
+                    "results/karyotype/karyotype_heatmap.png",
+                ]
             )
 
         if (
