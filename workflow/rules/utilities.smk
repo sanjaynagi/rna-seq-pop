@@ -39,31 +39,20 @@ rule genome_index:
         "v1.15.0/bio/samtools/faidx"
 
 
-rule index_bams:
-    """
-    Index bams with samtools
-    """
-    input:
-        bam="results/alignments/{sample}.hisat2.bam",
-    output:
-        idx="results/alignments/{sample}.hisat2.bam.bai",
-    log:
-        "logs/IndexBams/{sample}.log",
-    wrapper:
-        "v1.15.0/bio/samtools/index"
+if config["pipeline"] == "parabricks":
 
-
-rule restrict_to_snps:
-    """"
-    Filter out indels
-    """
-    input:   
-        "results/variantAnalysis/vcfs/haplotypecaller/variants.{contig}.vcf" if config['pipeline'] == 'parabricks' else "results/variantAnalysis/vcfs/freebayes/variants.{contig}.vcf",
-    output:
-        temp("results/variantAnalysis/vcfs/variants.{contig}.vcf"),
-    log:
-        "logs/bcftoolsView/{contig}.log",
-    params:
-        extra="-v snps",
-    wrapper:
-        "v1.15.0/bio/bcftools/view"
+    rule restrict_to_snps:
+        """
+        Filter out indels
+        """
+        input:
+            "results/variantAnalysis/vcfs/haplotypecaller/variants.{contig}.vcf",
+        output:
+            temp("results/variantAnalysis/vcfs/variants.{contig}.vcf"),
+        log:
+            "logs/bcftoolsView/{contig}.log",
+        conda:
+            "../envs/variants.yaml"
+        threads: 4
+        shell:
+            "bcftools view -v snps --threads {threads} -Ov -o {output} {input} 2> {log}"

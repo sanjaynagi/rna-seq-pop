@@ -30,8 +30,11 @@ rule kallisto_quant:
     log:
         "logs/kallisto/quant_{sample}.log",
     params:
-        extra="-b 100" if config['fastq']['paired'] is True else "-b 100 --single -l 75 -s 5",
-    threads: 24
+        extra=(
+            ("-b 100" if config["DifferentialExpression"]["isoform-level"]["activate"] else "-b 0")
+            + ("" if config["fastq"]["paired"] is True else " --single -l 75 -s 5")
+        ),
+    threads: 8
     wrapper:
         "v1.15.0/bio/kallisto/quant"
 
@@ -103,11 +106,6 @@ rule gene_set_enrichment_notebook:
     input:
         nb = f"{workflow.basedir}/notebooks/gene-set-enrichment-analysis.ipynb",
         kernel = "results/.kernel.set",
-        vcf=expand(
-            "results/variantAnalysis/vcfs/{dataset}.{contig}.vcf.gz",
-            contig=config["contigs"],
-            dataset=config["dataset"],
-        ) if config["VariantAnalysis"]["activate"] else [],
         metadata=config["metadata"],
         gaf=config["DifferentialExpression"]["GSEA"]["gaf"],
         DEresults=expand("results/genediff/{comp}.csv", comp=config["contrasts"]),
