@@ -13,3 +13,4 @@ dependencies:
   - papermill=2.4.0
   - ipykernel=6.25.2
   - plotly=5.17.0
+  - zarr>=2.16,<3

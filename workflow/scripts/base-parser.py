@@ -35,17 +35,23 @@ class parseString(object):
                     self.types[self.ref] += 1
                     self.string = self.string[1:]
                 elif self.string[1] == '+': 
-                    insertionLength = int(self.string[2])
-                    insertionSeq = self.string[3:3+ insertionLength]
+                    j = 2
+                    while j < len(self.string) and self.string[j].isdigit():
+                        j += 1
+                    insertionLength = int(self.string[2:j])
+                    insertionSeq = self.string[j:j + insertionLength]
                     self.types['+'].append(insertionSeq)
-                    self.string = self.string[3+insertionLength:]
+                    self.string = self.string[j + insertionLength:]
                 elif self.string[1] == '-':
-                    deletionLength = int(self.string[2])
-                    deletionSeq = self.string[3:3+deletionLength]
+                    j = 2
+                    while j < len(self.string) and self.string[j].isdigit():
+                        j += 1
+                    deletionLength = int(self.string[2:j])
+                    deletionSeq = self.string[j:j + deletionLength]
                     self.types['-'].append(deletionSeq)
-                    self.string = self.string[3+deletionLength:]
+                    self.string = self.string[j + deletionLength:]
                     
-            elif self.string[0] in self.types and\
+            elif self.string[0] in ('A', 'C', 'G', 'T') and\
                  ((len(self.string)==1) or (self.string[1] not in ['-','+'])):
                 # one of the four bases
                 self.types[self.string[0]] += 1

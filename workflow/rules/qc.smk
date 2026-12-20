@@ -108,7 +108,7 @@ rule multi_qc:
         else [],
         expand(
             "results/qc/coverage/{sample}.mosdepth.summary.txt", sample=samples
-        ) if config['QualityControl']['coverage']
+        ) if config['QualityControl']['coverage']['activate']
         else [],
         expand("results/qc/alignments/{sample}.flagstat", sample=samples),
         expand("results/counts/{sample}", sample=samples),
