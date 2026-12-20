@@ -42,13 +42,19 @@ class parseString(object):
                     ref_count += 1
                     i += 1
                 elif s[i + 1] == '+':
-                    indel_len = int(s[i + 2])
-                    ins_list.append(s[i + 3:i + 3 + indel_len])
-                    i += 3 + indel_len
+                    j = i + 2
+                    while j < n and s[j].isdigit():
+                        j += 1
+                    indel_len = int(s[i + 2:j])
+                    ins_list.append(s[j:j + indel_len])
+                    i = j + indel_len
                 else:
-                    indel_len = int(s[i + 2])
-                    del_list.append(s[i + 3:i + 3 + indel_len])
-                    i += 3 + indel_len
+                    j = i + 2
+                    while j < n and s[j].isdigit():
+                        j += 1
+                    indel_len = int(s[i + 2:j])
+                    del_list.append(s[j:j + indel_len])
+                    i = j + indel_len
             elif ch in ('A', 'C', 'G', 'T') and (i + 1 == n or (s[i + 1] != '-' and s[i + 1] != '+')):
                 types[ch] += 1
                 i += 1

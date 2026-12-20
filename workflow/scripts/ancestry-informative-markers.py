@@ -1,308 +1,260 @@
 #!/usr/bin/env python3
 
 """
-A script to determine the proportion of Anopheles gambiae/coluzzii alleles at Ancestry Informative Markers across the genome
+A script to determine the proportion of Anopheles gambiae/coluzzii (and arabiensis)
+alleles at Ancestry Informative Markers across the genome.
 """
 import sys
-sys.stderr = open(snakemake.log[0], "w")
+
+if "snakemake" in globals():
+    sys.stderr = open(snakemake.log[0], "w")
 
 import rnaseqpoptools as rnaseqpop
 import pandas as pd
 import numpy as np
 import zarr
-import allel
 from collections import defaultdict
 
-### AIMS ###
-dataset = snakemake.params['dataset']
-metadata = rnaseqpop.load_metadata(snakemake.input['metadata'])
-metadata = metadata.sort_values(by='species').reset_index(drop=True)
-contigs = snakemake.params['contigs']
-ploidy = snakemake.params['ploidy']
-numbers = rnaseqpop.get_numbers_dict(ploidy)
-qualflt = snakemake.params['qualflt']
-missingprop = snakemake.params['missingprop']
 
-# read AIMs
-aims = zarr.open(snakemake.input['aims_zarr_gambcolu'], mode='r')
+def _score_aims_contig(geno, ref, alt, aim_positions, target_allele_1, target_allele_2, subpops, treatments):
+    """Vectorized AIM scoring using integer allele matching (no string coercion or O(N^2) flips)."""
+    geno_arr = np.asarray(geno)
+    n_aims = len(aim_positions)
+    scores_1 = {t: np.full(n_aims, np.nan, dtype=np.float64) for t in treatments}
+    scores_2 = {t: np.full(n_aims, np.nan, dtype=np.float64) for t in treatments}
 
-## initialize dicts
-ancestryPerAim = {}
-aims_chrom_gamb = {}
-aims_chrom_colu = {}
-all_gamb = defaultdict(list)
-all_colu = defaultdict(list)
-n_aims_per_chrom = {}
+    if n_aims == 0:
+        return scores_1, scores_2
 
-for contig in contigs:
+    # Map each AIM's target alleles to VCF integer allele codes: 0=REF, 1..3=ALT[0..2], -2=absent
+    def _allele_codes(target_alleles):
+        codes = np.full(n_aims, -2, dtype=np.int16)
+        ref_arr = np.asarray(ref)
+        alt_arr = np.asarray(alt)
+        t_arr = np.asarray(target_alleles)
+        # Handle bytes vs str transparently
+        if ref_arr.dtype.kind == "S":
+            ref_arr = ref_arr.astype(str)
+        if alt_arr.dtype.kind == "S":
+            alt_arr = alt_arr.astype(str)
+        if t_arr.dtype.kind == "S":
+            t_arr = t_arr.astype(str)
 
-    # read in and filter data
-    path = f"results/variantAnalysis/vcfs/{dataset}.{contig}.vcf.gz"
-    vcf, geno, acsubpops, pos, alts, depth, snpeff, subpops, pops =  rnaseqpop.read_and_filter_vcf(path=path,
-                                                               contig=contig,
-                                                               samples=metadata,
-                                                               ploidy=ploidy,
-                                                               qualflt=qualflt,
-                                                               missingfltprop=missingprop)
-    aimspos = aims[contig]['POS'][:]
+        codes[ref_arr == t_arr] = 0
+        n_alts = alt_arr.shape[1] if alt_arr.ndim == 2 else 0
+        for a_idx in range(n_alts):
+            match = (codes == -2) & (alt_arr[:, a_idx] == t_arr)
+            codes[match] = a_idx + 1
+        return codes
 
-    # get intersection of aims and our SNPs
-    aims_pos_mask, aims_mask_2 = pos.locate_intersection(aimspos)
-    our_aims = pos[aims_pos_mask]
-    print(f"\n In the data, across all samples there are {our_aims.shape[0]} Ancestry Informative markers on Chromosome {contig}")
+    code_1 = _allele_codes(target_allele_1)
+    code_2 = _allele_codes(target_allele_2)
 
-    # get gamb and colu alleles, and subset to aims that we have in the rna-seq data 
-    aimscolu = aims[contig]['colu_allele'][:][aims_mask_2]
-    aimsgamb = aims[contig]['gamb_allele'][:][aims_mask_2]
+    for trt in treatments:
+        idx = subpops.get(trt)
+        if not idx:
+            continue
+        sub_gt = geno_arr[:, idx, :] if geno_arr.ndim == 3 else geno_arr[:, idx]
+        axes = (1, 2) if sub_gt.ndim == 3 else (1,)
+        valid = sub_gt != -1
+        denom = valid.sum(axis=axes)
+        has_calls = denom > 0
 
-    # get mask that was used in read_and_filter_vcf()
-    mask = pos.locate_intersection(vcf['variants/POS'])[1]
-    ref  = vcf['variants/REF'][mask][aims_pos_mask]
-    alt = vcf['variants/ALT'][mask][aims_pos_mask]
+        if sub_gt.ndim == 3:
+            c1 = code_1[:, None, None]
+            c2 = code_2[:, None, None]
+        else:
+            c1 = code_1[:, None]
+            c2 = code_2[:, None]
 
-    # filter geno array to set of aims
-    geno_aims = geno.compress(aims_pos_mask, axis=0)
+        hits_1 = (valid & (sub_gt == c1)).sum(axis=axes)
+        hits_2 = (valid & (sub_gt == c2)).sum(axis=axes)
+        np.divide(hits_1, denom, out=scores_1[trt], where=has_calls)
+        np.divide(hits_2, denom, out=scores_2[trt], where=has_calls)
 
-    totalgambscore = {}
-    totalcoluscore = {}
-
-    for aim in our_aims:
-
-        gambscore = {}
-        coluscore = {}
-
-        # filter arrays 
-        mask = our_aims == aim
-        ref_ = ref[mask]
-        alt_ = alt[mask]
-        aimscolu_ = aimscolu[mask]
-        aimsgamb_ = aimsgamb[mask]
-
-        gn_aim = geno_aims.compress(mask, axis=0)
-
-        # convert genotypes to nucleotides
-        gn2nucleotide = {0:ref_[0],
-                        1:alt_[0][0],
-                         2:alt_[0][1],
-                         3:alt_[0][2],
-                        -1:float("nan")}
-        gn = rnaseqpop.replace_with_dict2_generic(gn_aim, gn2nucleotide)
-
-        # for each sample, get proportion of gambiae/coluzzii alleles
-        # alleles that are different to both will be missed here
-        for sample in metadata.treatment.unique():
-            alleles = gn.take(subpops[sample], axis=1).flatten()
-            
-            # at each AIM, do we have gamb or colu alleles
-            gamb = alleles[alleles != 'nan'] == aimsgamb_
-            colu = alleles[alleles != 'nan'] == aimscolu_
-
-            # get proportion of gamb v colu alleles at each locus
-            gambscore[sample] = np.mean(gamb)
-            coluscore[sample] = np.mean(colu)
-
-        totalgambscore[aim] = dict(gambscore)
-        totalcoluscore[aim] = dict(coluscore)
-
-        gambscores = rnaseqpop.flip_dict(totalgambscore)
-        coluscores = rnaseqpop.flip_dict(totalcoluscore)
-
-        prop_gambiae = {}
-        prop_colu = {}
-        n_aims_per_sample = {}
-
-        for sample in metadata.treatment.unique():
-
-            prop_gambiae[sample] = np.nanmean(np.array(list(gambscores[sample].values())))
-            all_gamb[sample].append(np.nanmean(np.array(list(gambscores[sample].values()))))
-            prop_colu[sample] = np.nanmean(np.array(list(coluscores[sample].values())))
-            all_colu[sample].append(np.nanmean(np.array(list(coluscores[sample].values()))))
-            
-            arr = np.array(list(gambscores[sample].values()))
-            dim = arr.shape[0]
-            n_aims_per_sample[sample] = dim-np.sum(np.isnan(arr))
-            
-    # store AIM fractions for each chromosome in outer dict 
-    aims_chrom_gamb[contig] = dict(prop_gambiae)
-    aims_chrom_colu[contig] = dict(prop_colu)
-    n_aims_per_chrom[contig] = dict(n_aims_per_sample)
-
-    # Store ancestry score per aim
-    ancestryPerAim[contig] = pd.concat([pd.DataFrame(gambscores).add_suffix("_gamb"), pd.DataFrame(coluscores).add_suffix("_colu")], axis=1)
-    ancestryPerAim[contig]['contig'] = contig
-
-    # plot and store for each chromosome
-    coludf = pd.DataFrame.from_dict(prop_colu, orient='index', columns=['AIM_fraction_coluzzii'])
-    gambdf = pd.DataFrame.from_dict(prop_gambiae, orient='index', columns=['AIM_fraction_gambiae'])
-    perchromdf = gambdf.merge(coludf, left_index=True, right_index=True)
-    aimsperchromdf = pd.DataFrame.from_dict(n_aims_per_sample, orient='index', columns=['n_AIMs'])
-
-    perchromdf.to_csv(f"results/variantAnalysis/ancestry/AIM_fraction_{contig}.tsv", sep="\t", index=True)
-    rnaseqpop.plot_aims(perchromdf, aimsperchromdf, species1="coluzzii", species2="gambiae", figtitle=f"AIM_fraction_{contig}", total=False)
+    return scores_1, scores_2
 
 
-aims_chrom_gamb = rnaseqpop.flip_dict(aims_chrom_gamb)
-aims_chrom_colu = rnaseqpop.flip_dict(aims_chrom_colu)
-n_aims_per_chrom = rnaseqpop.flip_dict(n_aims_per_chrom)
+def run_aims_comparison(
+    dataset,
+    metadata,
+    contigs,
+    ploidy,
+    qualflt,
+    missingprop,
+    zarr_path,
+    allele_key_1,
+    allele_key_2,
+    species1,
+    species2,
+    suffix_1,
+    suffix_2,
+    chrom_tsv_template,
+    chrom_fig_template,
+    summary_tsv,
+    n_aims_tsv,
+    per_aim_tsv,
+    whole_genome_fig,
+    label,
+):
+    aims = zarr.open(zarr_path, mode="r")
+    treatments = list(metadata["treatment"].unique())
 
-# get ancestry per aim for later plotting on chromosome
-ancestryPerAim = pd.concat(ancestryPerAim, axis=0)
-ancestryPerAim.to_csv("results/variantAnalysis/ancestry/ancestryScorePerAim.tsv", sep="\t")
-
-# get genome wide average AIM fractions
-for k in all_gamb:
-    all_gamb[k] = np.nanmean(all_gamb[k])
-    all_colu[k] = np.nanmean(all_colu[k])
-
-df1 = pd.DataFrame.from_dict(all_gamb, orient='index',columns=['AIM_fraction_gambiae'])
-df2 = pd.DataFrame.from_dict(all_colu, orient='index', columns=['AIM_fraction_coluzzii'])
-n_aimsdf = pd.DataFrame.from_dict(n_aims_per_chrom)
-n_aimsdf.to_csv(f"results/variantAnalysis/ancestry/n_AIMS_per_chrom.tsv", sep="\t", index=True)
-
-df = df1.merge(df2, left_index=True, right_index=True)
-df.to_csv(f"results/variantAnalysis/ancestry/AIMs_summary.tsv", sep="\t", index=True)
-
-rnaseqpop.plot_aims(df, n_aimsdf, species1="coluzzii", species2="gambiae", figtitle="AIM_fraction_whole_genome", total=True)
-
-
-
-
-########### The same but for arabiensis v gambiae/coluzzii 
-# script should be modularised but no time atm, isnt necessary
-
-if metadata['species'].isin(['arabiensis']).any():
-
-    aims = zarr.open(snakemake.input['aims_zarr_arab'], mode='r')
-
-    aims_chrom_gamb = {}
-    aims_chrom_arab = {}
-    all_gamb = defaultdict(list)
-    all_arab = defaultdict(list)
+    aims_chrom_1 = {}
+    aims_chrom_2 = {}
     n_aims_per_chrom = {}
+    all_1 = defaultdict(list)
+    all_2 = defaultdict(list)
+    ancestry_per_aim = {}
 
     for contig in contigs:
-
-        # read in and filter data
         path = f"results/variantAnalysis/vcfs/{dataset}.{contig}.vcf.gz"
-        vcf, geno, acsubpops, pos, depth, snpeff, subpops, pops = rnaseqpop.read_and_filter_vcf(path=path,
-                                                                contig=contig,
-                                                                samples=metadata,
-                                                                qualflt=qualflt,
-                                                                missingfltprop=missingprop)
-        aimspos = aims[contig]['POS'][:]
-
-        # get intersection of aims and our SNPs
+        vcf, geno, acsubpops, pos, alts, depth, snpeff, subpops, pops = rnaseqpop.read_and_filter_vcf(
+            path=path,
+            contig=contig,
+            samples=metadata,
+            ploidy=ploidy,
+            qualflt=qualflt,
+            missingfltprop=missingprop,
+        )
+        aimspos = aims[contig]["POS"][:]
         aims_pos_mask, aims_mask_2 = pos.locate_intersection(aimspos)
         our_aims = pos[aims_pos_mask]
-        print(f"\n In the data, across all samples there are {our_aims.shape[0]} gamb-arab Ancestry Informative markers on Chromosome {contig}")
+        print(
+            f"\n In the data, across all samples there are {our_aims.shape[0]} "
+            f"{label} Ancestry Informative markers on Chromosome {contig}"
+        )
 
-        # get gamb and colu alleles, and subset to aims that we have in the rna-seq data 
-        aimsgamb = aims[contig]['gambcolu_allele'][:][aims_mask_2]
-        aimsarab = aims[contig]['arab_allele'][:][aims_mask_2]
+        aims_a1 = aims[contig][allele_key_1][:][aims_mask_2]
+        aims_a2 = aims[contig][allele_key_2][:][aims_mask_2]
 
-        # get mask that was used in read_and_filter_vcf()
-        mask = pos.locate_intersection(vcf['variants/POS'])[1]
-        ref  = vcf['variants/REF'][mask][aims_pos_mask]
-        alt = vcf['variants/ALT'][mask][aims_pos_mask]
-
-        # filter geno array to set of aims
+        mask = np.searchsorted(vcf["variants/POS"], pos)
+        ref = vcf["variants/REF"][mask][aims_pos_mask]
+        alt = vcf["variants/ALT"][mask][aims_pos_mask]
         geno_aims = geno.compress(aims_pos_mask, axis=0)
 
-        totalgambscore = {}
-        totalarabscore = {}
+        scores_1, scores_2 = _score_aims_contig(
+            geno_aims, ref, alt, our_aims, aims_a1, aims_a2, subpops, treatments
+        )
 
-        for aim in our_aims:
+        prop_1 = {}
+        prop_2 = {}
+        n_aims_per_sample = {}
+        for trt in treatments:
+            arr_1 = scores_1[trt]
+            arr_2 = scores_2[trt]
+            m1 = np.nanmean(arr_1) if arr_1.size else np.nan
+            m2 = np.nanmean(arr_2) if arr_2.size else np.nan
+            prop_1[trt] = m1
+            prop_2[trt] = m2
+            all_1[trt].append(m1)
+            all_2[trt].append(m2)
+            n_aims_per_sample[trt] = int(np.sum(~np.isnan(arr_1)))
 
-            gambscore = {}
-            arabscore = {}
+        aims_chrom_1[contig] = prop_1
+        aims_chrom_2[contig] = prop_2
+        n_aims_per_chrom[contig] = n_aims_per_sample
 
-            # filter arrays 
-            mask = our_aims == aim
-            ref_ = ref[mask]
-            alt_ = alt[mask]
-            aimsarab_ = aimsarab[mask]
-            aimsgamb_ = aimsgamb[mask]
+        df_s1 = pd.DataFrame({trt: scores_1[trt] for trt in treatments}, index=our_aims).add_suffix(suffix_1)
+        df_s2 = pd.DataFrame({trt: scores_2[trt] for trt in treatments}, index=our_aims).add_suffix(suffix_2)
+        per_aim_df = pd.concat([df_s1, df_s2], axis=1)
+        per_aim_df["contig"] = contig
+        ancestry_per_aim[contig] = per_aim_df
 
-            gn_aim = geno_aims.compress(mask, axis=0)
+        df_1 = pd.DataFrame.from_dict(prop_1, orient="index", columns=[f"AIM_fraction_{species2}"])
+        df_2 = pd.DataFrame.from_dict(prop_2, orient="index", columns=[f"AIM_fraction_{species1}"])
+        perchromdf = df_1.merge(df_2, left_index=True, right_index=True)
+        aimsperchromdf = pd.DataFrame.from_dict(n_aims_per_sample, orient="index", columns=["n_AIMs"])
 
-            #convert genotypes to nucleotides
-            gn2nucleotide = {0:ref_[0],
-                            1:alt_[0][0],
-                            2:alt_[0][1],
-                            3:alt_[0][2],
-                            -1:float("nan")}
-            gn = rnaseqpop.replace_with_dict2_generic(gn_aim, gn2nucleotide)
+        perchromdf.to_csv(chrom_tsv_template.format(contig=contig), sep="\t", index=True)
+        rnaseqpop.plot_aims(
+            perchromdf,
+            aimsperchromdf,
+            species1=species1,
+            species2=species2,
+            figtitle=chrom_fig_template.format(contig=contig),
+            total=False,
+        )
 
-            # for each sample, get proportion of gambiae/arabiensis alleles
-            # alleles that are different to both will be missed here
-            for sample in metadata.treatment.unique():
-                alleles = gn.take(subpops[sample], axis=1).flatten()
-                
-                # at each AIM, do we have gamb or arab alleles
-                gamb = alleles[alleles != 'nan'] == aimsgamb_
-                arab = alleles[alleles != 'nan'] == aimsarab_
+    n_aims_flipped = rnaseqpop.flip_dict(n_aims_per_chrom)
+    pd.concat(ancestry_per_aim, axis=0).to_csv(per_aim_tsv, sep="\t")
 
-                # get proportion of gamb v arab alleles at each locus
-                gambscore[sample] = np.mean(gamb)
-                arabscore[sample] = np.mean(arab)
+    avg_1 = {k: np.nanmean(v) for k, v in all_1.items()}
+    avg_2 = {k: np.nanmean(v) for k, v in all_2.items()}
 
-            totalgambscore[aim] = dict(gambscore)
-            totalarabscore[aim] = dict(arabscore)
+    df1 = pd.DataFrame.from_dict(avg_1, orient="index", columns=[f"AIM_fraction_{species2}"])
+    df2 = pd.DataFrame.from_dict(avg_2, orient="index", columns=[f"AIM_fraction_{species1}"])
+    n_aimsdf = pd.DataFrame.from_dict(n_aims_flipped)
+    n_aimsdf.to_csv(n_aims_tsv, sep="\t", index=True)
 
-            gambscores = rnaseqpop.flip_dict(totalgambscore)
-            arabscores = rnaseqpop.flip_dict(totalarabscore)
+    summary_df = df1.merge(df2, left_index=True, right_index=True)
+    summary_df.to_csv(summary_tsv, sep="\t", index=True)
+    rnaseqpop.plot_aims(
+        summary_df,
+        n_aimsdf,
+        species1=species1,
+        species2=species2,
+        figtitle=whole_genome_fig,
+        total=True,
+    )
 
-            prop_gambiae = {}
-            prop_arab = {}
-            n_aims_per_sample = {}
 
-            for sample in metadata.treatment.unique():
+def main():
+    dataset = snakemake.params["dataset"]
+    metadata = rnaseqpop.load_metadata(snakemake.input["metadata"])
+    metadata = metadata.sort_values(by="species").reset_index(drop=True)
+    contigs = snakemake.params["contigs"]
+    ploidy = snakemake.params["ploidy"]
+    qualflt = snakemake.params["qualflt"]
+    missingprop = snakemake.params["missingprop"]
 
-                prop_gambiae[sample] = np.nanmean(np.array(list(gambscores[sample].values())))
-                all_gamb[sample].append(np.nanmean(np.array(list(gambscores[sample].values()))))
-                prop_arab[sample] = np.nanmean(np.array(list(arabscores[sample].values())))
-                all_arab[sample].append(np.nanmean(np.array(list(arabscores[sample].values()))))
+    run_aims_comparison(
+        dataset=dataset,
+        metadata=metadata,
+        contigs=contigs,
+        ploidy=ploidy,
+        qualflt=qualflt,
+        missingprop=missingprop,
+        zarr_path=snakemake.input["aims_zarr_gambcolu"],
+        allele_key_1="gamb_allele",
+        allele_key_2="colu_allele",
+        species1="coluzzii",
+        species2="gambiae",
+        suffix_1="_gamb",
+        suffix_2="_colu",
+        chrom_tsv_template="results/variantAnalysis/ancestry/AIM_fraction_{contig}.tsv",
+        chrom_fig_template="AIM_fraction_{contig}",
+        summary_tsv="results/variantAnalysis/ancestry/AIMs_summary.tsv",
+        n_aims_tsv="results/variantAnalysis/ancestry/n_AIMS_per_chrom.tsv",
+        per_aim_tsv="results/variantAnalysis/ancestry/ancestryScorePerAim.tsv",
+        whole_genome_fig="AIM_fraction_whole_genome",
+        label="gamb-colu",
+    )
 
-                arr = np.array(list(gambscores[sample].values()))
-                dim = arr.shape[0]
-                n_aims_per_sample[sample] = dim-np.sum(np.isnan(arr))
+    if metadata["species"].isin(["arabiensis"]).any():
+        run_aims_comparison(
+            dataset=dataset,
+            metadata=metadata,
+            contigs=contigs,
+            ploidy=ploidy,
+            qualflt=qualflt,
+            missingprop=missingprop,
+            zarr_path=snakemake.input["aims_zarr_arab"],
+            allele_key_1="gambcolu_allele",
+            allele_key_2="arab_allele",
+            species1="arabiensis",
+            species2="gambiae",
+            suffix_1="_gamb",
+            suffix_2="_arab",
+            chrom_tsv_template="results/variantAnalysis/ancestry/AIM_fraction_{contig}.arab.tsv",
+            chrom_fig_template="AIM_fraction_arab_{contig}",
+            summary_tsv="results/variantAnalysis/ancestry/AIMs_summary_arab.tsv",
+            n_aims_tsv="results/variantAnalysis/ancestry/n_AIMS_per_chrom_arab.tsv",
+            per_aim_tsv="results/variantAnalysis/ancestry/ancestryScorePerAim_arab.tsv",
+            whole_genome_fig="AIM_fraction_whole_genome_arab",
+            label="gamb-arab",
+        )
 
-        aims_chrom_gamb[contig] = dict(prop_gambiae)
-        aims_chrom_arab[contig] = dict(prop_arab)
-        n_aims_per_chrom[contig] = dict(n_aims_per_sample)
 
-        # Store ancestry score per aim
-        ancestryPerAim[contig] = pd.concat([pd.DataFrame(gambscores).add_suffix("_gamb"), pd.DataFrame(coluscores).add_suffix("_colu")], axis=1)
-        ancestryPerAim[contig]['contig'] = contig
-
-        # plot and store for each chromosome
-        gambdf = pd.DataFrame.from_dict(prop_gambiae, orient='index', columns=['AIM_fraction_gambiae'])
-        arabdf = pd.DataFrame.from_dict(prop_arab, orient='index', columns=['AIM_fraction_arabiensis'])
-        perchromdf = gambdf.merge(arabdf, left_index=True, right_index=True)
-        aimsperchromdf = pd.DataFrame.from_dict(n_aims_per_sample, orient='index', columns=['n_AIMs'])
-
-        perchromdf.to_csv(f"results/variantAnalysis/ancestry/AIM_fraction_{contig}.arab.tsv", sep="\t", index=True)
-        rnaseqpop.plot_aims(perchromdf, aimsperchromdf, species1="arabiensis", species2="gambiae", figtitle=f"AIM_fraction_arab_{contig}", total=False)
-
-    aims_chrom_gamb = rnaseqpop.flip_dict(aims_chrom_gamb)
-    aims_chrom_arab = rnaseqpop.flip_dict(aims_chrom_arab)
-    n_aims_per_chrom = rnaseqpop.flip_dict(n_aims_per_chrom)
-
-    # get ancestry per aim for later plotting on chromosome
-    ancestryPerAim = pd.concat(ancestryPerAim, axis=0)
-    ancestryPerAim.to_csv("results/variantAnalysis/ancestry/ancestryScorePerAim.tsv", sep="\t")
-
-    # get genome wide average AIM fractions
-    for k in all_gamb:
-        all_gamb[k] = np.nanmean(all_gamb[k])
-        all_arab[k] = np.nanmean(all_arab[k])
-
-    df1 = pd.DataFrame.from_dict(all_gamb, orient='index', columns=['AIM_fraction_gambiae'])
-    df2 = pd.DataFrame.from_dict(all_arab, orient='index', columns=['AIM_fraction_arabiensis'])
-    n_aimsdf = pd.DataFrame.from_dict(n_aims_per_chrom)
-    n_aimsdf.to_csv(f"results/variantAnalysis/ancestry/n_AIMS_per_chrom_arab.tsv", sep="\t", index=True)
-
-    df = df1.merge(df2, left_index=True, right_index=True)
-    df.to_csv(f"results/variantAnalysis/ancestry/AIMs_summary_arab.tsv", sep="\t", index=True)
-
-    rnaseqpop.plot_aims(df, n_aimsdf, species1="arabiensis", species2="gambiae", figtitle="AIM_fraction_whole_genome", total=True)
+if __name__ == "__main__" and "snakemake" in globals():
+    main()
