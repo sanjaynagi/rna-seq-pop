@@ -131,7 +131,14 @@ def test_gene_families_domain_helper():
 
 def test_pins_and_notebooks_valid():
     env = yaml.safe_load((REPO_ROOT / "workflow" / "envs" / "pythonGenomics.yaml").read_text())
-    assert any("zarr" in str(d) and "<3" in str(d) for d in env["dependencies"])
+    deps = [str(d) for d in env["dependencies"]]
+    assert "python>=3.10" in deps
+    assert any("zarr" in d and "<3" in d for d in deps)
+
+    jb_env = yaml.safe_load((REPO_ROOT / "workflow" / "envs" / "jupyterbook.yaml").read_text())
+    jb_deps = [str(d) for d in jb_env["dependencies"]]
+    assert "python>=3.10" in jb_deps
+    assert any("jupyter-book" in d and "<2" in d for d in jb_deps)
 
     qc = (REPO_ROOT / "workflow" / "rules" / "qc.smk").read_text()
     assert "config['QualityControl']['coverage']['activate']" in qc
