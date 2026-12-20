@@ -17,7 +17,9 @@ def _plot_empty_heatmap(path, figsize, message="No variant data available", dpi=
     plt.figure(figsize=figsize)
     plt.text(0.5, 0.5, message, ha="center", va="center", fontsize=14)
     plt.axis("off")
-    plt.savefig(path, bbox_inches="tight", dpi=dpi)
+    for p in ([path] if isinstance(path, (str, os.PathLike)) else path):
+        plt.savefig(p, bbox_inches="tight", dpi=dpi)
+    plt.close()
 
 
 def load_metadata(metadata_path):
@@ -58,6 +60,7 @@ def plot_windowed(statName, cohortText, cohortNoSpaceText, values, midpoints, pr
     plt.title(f"{statName} | {cohortText} | Chromosome {contig}", fontdict={'fontsize':20})
     if save: plt.savefig(f"{prefix}/{cohortNoSpaceText}.{statName}.{contig}.svg",format="svg", dpi=300)
     if save: plt.savefig(f"{prefix}/{cohortNoSpaceText}.{statName}.{contig}.pdf",format="pdf", dpi=300)
+    plt.close()
 
     
 
@@ -85,7 +88,9 @@ def plot_rectangular(voiFreqTable, path, annot=True, xlab="Sample", ylab="Varian
     plt.yticks(fontsize=ytick_fontsize)
     plt.xlabel(xlab, fontdict={'fontsize':14}, labelpad=20)
     plt.ylabel(ylab, fontdict={'fontsize':14})
-    plt.savefig(path, bbox_inches='tight', dpi=dpi)
+    for p in ([path] if isinstance(path, (str, os.PathLike)) else path):
+        plt.savefig(p, bbox_inches='tight', dpi=dpi)
+    plt.close()
     
 def get_allele_freq_table(muts, Path, var="sample", mean_=False, lowCov=10, id_col="Name"):
     freq_frames = []
@@ -95,9 +100,14 @@ def get_allele_freq_table(muts, Path, var="sample", mean_=False, lowCov=10, id_c
     if id_col not in muts.columns:
         raise ValueError(f"id_col '{id_col}' is not present in mutation table.")
 
-    for _, mut_row in muts.iterrows():
-        mut_id = str(mut_row[id_col])
-        mut_name = str(mut_row["Name"])
+    if mean_:
+        row_iter = zip(muts[id_col], muts["Name"], muts["Gene"])
+    else:
+        row_iter = ((mid, mname, None) for mid, mname in zip(muts[id_col], muts["Name"]))
+
+    for mut_id, mut_name, mut_gene in row_iter:
+        mut_id = str(mut_id)
+        mut_name = str(mut_name)
         csv_path = Path.format(mut=mut_id, mut_id=mut_id, name=mut_name)
         if not os.path.exists(csv_path):
             continue
@@ -107,7 +117,7 @@ def get_allele_freq_table(muts, Path, var="sample", mean_=False, lowCov=10, id_c
             continue
 
         if mean_:
-            df['gene'] = mut_row['Gene']
+            df['gene'] = mut_gene
         df['name'] = df['chrom'].astype(str) + ":"+ df['pos'].astype(str) + "  " + df['gene'].astype(str) + " | " + df['mutation'].astype(str)
         df['frequency'] = df.filter(like="proportion").sum(axis=1)
         if var not in df.columns or cov_var not in df.columns:
@@ -123,8 +133,12 @@ def get_allele_freq_table(muts, Path, var="sample", mean_=False, lowCov=10, id_c
     voiFreqTable = voiData.pivot_table(index="name", columns=var, values="frequency", aggfunc="first").round(2)
     voiCovTable = covData.pivot_table(index="name", columns=var, values=cov_var, aggfunc="first").round(2)
 
-    annotTable = voiFreqTable.apply(lambda col: col.map(_format_annot_value))
-    asteriskTable = voiCovTable.apply(lambda col: col.map(lambda x: "*" if pd.notna(x) and x < lowCov else ""))
+    annotTable = voiFreqTable.map(_format_annot_value)
+    asteriskTable = pd.DataFrame(
+        np.where(voiCovTable.notna() & (voiCovTable < lowCov), "*", ""),
+        index=voiCovTable.index,
+        columns=voiCovTable.columns,
+    )
     annotTable = annotTable + asteriskTable
     return(voiFreqTable, annotTable)
 
@@ -183,7 +197,10 @@ def plot_two_rectangular(FreqTable1, annotdf1, FreqTable2, annotdf2, path, ylab=
     plt.setp(ax[1].get_xticklabels(), fontsize=_scaled_font(FreqTable2.shape[1], min_size=8, max_size=16, base=36), rotation=45, ha='right', rotation_mode="anchor")
     ax[1].set(xlabel="", ylabel="")
     if title2 != None: plt.title(title2, fontsize=28)
-    if path != None: plt.savefig(path, bbox_inches='tight', dpi=dpi)
+    if path != None:
+        for p in ([path] if isinstance(path, (str, os.PathLike)) else path):
+            plt.savefig(p, bbox_inches='tight', dpi=dpi)
+    plt.close(fig)
 
     
 
@@ -260,26 +277,41 @@ def get_numbers_dict(ploidy):
     return(numbers)
 
 
-def read_and_filter_vcf(path, contig, samples, ploidy, qualflt=30, missingfltprop=0.6, verbose=False):
+def read_and_filter_vcf(
+    path,
+    contig,
+    samples,
+    ploidy,
+    qualflt=30,
+    missingfltprop=0.6,
+    verbose=False,
+    fields=None,
+    need_ac_subpops=True,
+    need_snpeff=True,
+    return_mask=False,
+):
 
     """
     This function reads a VCF file, and filters it to a given quality and missingness proportion
     """
     numbers = get_numbers_dict(ploidy)
+    if fields is None:
+        fields = ['calldata/*', 'variants/*', 'samples']
     
     print(f"\n-------------- Reading VCF for chromosome {contig} --------------")
     vcf = allel.read_vcf(path, 
                       numbers=numbers,
-                     fields=['calldata/*', 'variants/*', 'samples'])
+                      fields=fields)
     
     #get sample names and indices
     samplenames = vcf['samples']
+    sample_to_treatment = {}
+    for sid, trt in zip(samples['sampleID'], samples['treatment']):
+        sample_to_treatment.setdefault(sid, trt)
     ind = defaultdict(list)
-    for s,names in enumerate(samplenames):
-        idx = np.where(np.isin(samples['sampleID'],names))[0][0]
-        t = samples.treatment[idx]
-        ind[t].append(s)
-        subpops = dict(ind)
+    for s, name in enumerate(samplenames):
+        ind[sample_to_treatment[name]].append(s)
+    subpops = dict(ind)
 
     if verbose: print(subpops, "\n")
     
@@ -289,9 +321,12 @@ def read_and_filter_vcf(path, contig, samples, ploidy, qualflt=30, missingfltpro
     passfilter = qual >= qualflt
     print(f"QUAL filter will retain {passfilter.sum()} SNPs retained out of {passfilter.shape[0]} for chromosome {contig}")
 
-       #missingness filters 
-    ac = allel.GenotypeArray(vcf['calldata/GT']).count_alleles()
-    snpcounts = ac.sum(axis=1)
+    # missingness filters: count called alleles (non-missing >= 0) without allocating AlleleCountsArray
+    gt = vcf['calldata/GT']
+    if gt.ndim == 3:
+        snpcounts = (gt >= 0).sum(axis=(1, 2))
+    else:
+        snpcounts = (gt >= 0).sum(axis=1)
     missingflt = snpcounts.max()*missingfltprop # must have at least 1/p alleles present
     missingness_flt = snpcounts >= missingflt
     print(f"Missingness filter will retain {missingness_flt.sum()} SNPs out of {missingness_flt.shape[0]} for chromosome {contig}")
@@ -300,18 +335,23 @@ def read_and_filter_vcf(path, contig, samples, ploidy, qualflt=30, missingfltpro
     print(f"The combined filter will retain {passfilter.sum()} SNPs out of {passfilter.shape[0]} for chromosome {contig}")
     
     if ploidy == 1:
-        geno = allel.HaplotypeArray(vcf['calldata/GT'].compress(passfilter, axis=0))
+        geno = allel.HaplotypeArray(gt.compress(passfilter, axis=0))
     else: 
-        geno = allel.GenotypeArray(vcf['calldata/GT'].compress(passfilter, axis=0))
+        geno = allel.GenotypeArray(gt.compress(passfilter, axis=0))
 
     pos = allel.SortedIndex(vcf['variants/POS'].compress(passfilter, axis=0))     
-    depth = vcf['variants/DP'].compress(passfilter, axis=0)
-    alts = vcf['variants/ALT'][passfilter]
-    #extract snpeff info and filter   
-    snpeff = pd.DataFrame(vcf['variants/ANN'])[0].str.split("|", expand=True)[passfilter]
+    depth = vcf['variants/DP'].compress(passfilter, axis=0) if 'variants/DP' in vcf else None
+    alts = vcf['variants/ALT'][passfilter] if 'variants/ALT' in vcf else None
+    #extract snpeff info only for passing variants
+    if need_snpeff and 'variants/ANN' in vcf:
+        snpeff = pd.Series(vcf['variants/ANN'][passfilter]).str.split("|", expand=True)
+    else:
+        snpeff = None
     
-    ac_subpops = geno.count_alleles_subpops(subpops)
+    ac_subpops = geno.count_alleles_subpops(subpops) if need_ac_subpops else None
     
+    if return_mask:
+        return(vcf, geno, ac_subpops, pos, alts, depth, snpeff, subpops, samplenames, passfilter)
     return(vcf, geno, ac_subpops, pos, alts, depth, snpeff, subpops, samplenames)
     
 
@@ -346,19 +386,12 @@ def windowed_diversity(geno, pos, subpops, statistic='pi', window_size=20000):
     return(pi)
 
 def diversity_ci_table(div_dict, statistic='pi'):
-    import math
     div_stat = pd.concat(div_dict)
     stats = div_stat.groupby(['treatment'])[statistic].agg(['mean', 'count', 'std'])
 
-    ci95_hi = []
-    ci95_lo = []
-    for i in stats.index:
-        m, c, s = stats.loc[i]
-        ci95_hi.append(m + 1.96*s/math.sqrt(c))
-        ci95_lo.append(m - 1.96*s/math.sqrt(c))
-
-    stats['ci95_hi'] = ci95_hi
-    stats['ci95_lo'] = ci95_lo
+    margin = 1.96 * stats['std'] / np.sqrt(stats['count'])
+    stats['ci95_hi'] = stats['mean'] + margin
+    stats['ci95_lo'] = stats['mean'] - margin
     return(stats)
 
 
@@ -415,16 +448,24 @@ def plot_density(pos, window_size, title, path):
 
 def legend_without_duplicate_labels(ax, **kwargs):
     handles, labels = ax.get_legend_handles_labels()
-    unique = [(h, l) for i, (h, l) in enumerate(zip(handles, labels)) if l not in labels[:i]]
+    seen = set()
+    unique = []
+    for h, l in zip(handles, labels):
+        if l not in seen:
+            seen.add(l)
+            unique.append((h, l))
     ax.legend(*zip(*unique), **kwargs)
 
 def plot_pca_coords(coords, model, pc1, pc2, ax, sample_population, samples, pop_colours):
         sns.despine(ax=ax, offset=5)
         x = coords[:, pc1]
         y = coords[:, pc2]
-        for pop in sample_population:
-            treatment = samples[samples['sampleID'] == pop]['treatment'].values[0]
-            flt = (sample_population == pop)
+        sample_to_treatment = {}
+        for sid, trt in zip(samples['sampleID'], samples['treatment']):
+            sample_to_treatment.setdefault(sid, trt)
+        treatments = np.array([sample_to_treatment[pop] for pop in sample_population])
+        for treatment in dict.fromkeys(treatments):
+            flt = treatments == treatment
             ax.plot(x[flt], y[flt], marker='o', linestyle=' ', color=pop_colours[treatment], 
                     label=treatment, markersize=14, mec='k', mew=.5)
 
@@ -524,45 +565,110 @@ def plot_aims(df, n_aims, species1="coluzzii", species2="gambiae", figtitle="AIM
     plt.savefig(f"results/variantAnalysis/ancestry/{figtitle}.pdf", dpi=300)
     plt.close()    
 
+def _merge_intervals(starts, ends):
+    """Merge 1-based inclusive [start, end] intervals into sorted disjoint pairs."""
+    if len(starts) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    s = np.asarray(starts, dtype=np.int64)
+    e = np.asarray(ends, dtype=np.int64)
+    order = np.argsort(s, kind="mergesort")
+    s = s[order]
+    e = e[order]
+    # Keep only valid intervals where start <= end
+    valid = s <= e
+    s = s[valid]
+    e = e[valid]
+    if s.size == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    merged_s = [int(s[0])]
+    merged_e = [int(e[0])]
+    for start, end in zip(s[1:].tolist(), e[1:].tolist()):
+        if start <= merged_e[-1] + 1:
+            if end > merged_e[-1]:
+                merged_e[-1] = end
+        else:
+            merged_s.append(start)
+            merged_e.append(end)
+    return np.asarray(merged_s, dtype=np.int64), np.asarray(merged_e, dtype=np.int64)
+
+
+def _interval_length(starts, ends):
+    ms, me = _merge_intervals(starts, ends)
+    if ms.size == 0:
+        return 0
+    return int((me - ms + 1).sum())
+
+
+def _interval_intersection_length(s1, e1, s2, e2):
+    ms1, me1 = _merge_intervals(s1, e1)
+    ms2, me2 = _merge_intervals(s2, e2)
+    i = j = total = 0
+    n1, n2 = ms1.size, ms2.size
+    while i < n1 and j < n2:
+        lo = ms1[i] if ms1[i] > ms2[j] else ms2[j]
+        hi = me1[i] if me1[i] < me2[j] else me2[j]
+        if lo <= hi:
+            total += int(hi - lo + 1)
+        if me1[i] < me2[j]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
 def get_snp_gff_stats(gff, pos):
     """
     Calculates number of sites found that intersect with a GFF feature and the proportion % 
     """
-    
-    refBases = allel.SortedIndex(np.arange(1, gff['end'].max()+1))
+    ref_len = int(gff['end'].max())
+    n_pos = pos.shape[0]
 
-    exons = gff.query("type == 'exon'")
-    genes = gff.query("type == 'gene'")
-    
+    type_groups = {feat: df for feat, df in gff.groupby('type', sort=False)}
+    exons = type_groups.get('exon', gff.iloc[0:0])
+    genes = type_groups.get('gene', gff.iloc[0:0])
+
     ## Get intergenic and intronic SNP numbers
-    snpsInGenesBool = pos.locate_intersection_ranges(genes['start'], genes['end'])[0] # Locate genic snps
-    intergenicSNPs = pos[~snpsInGenesBool]                 # get complement of genic snps - intergenic
-    genicSNPs = pos[snpsInGenesBool]             
+    snpsInGenesBool = pos.locate_intersection_ranges(genes['start'], genes['end'])[0]
+    intergenic_count = int((~snpsInGenesBool).sum())
+    genicSNPs = pos[snpsInGenesBool]
     snpsInExonsBool = genicSNPs.locate_intersection_ranges(exons['start'], exons['end'])[0]
-    exonicSNPs = genicSNPs[snpsInExonsBool]
-    intronicSNPs = genicSNPs[~snpsInExonsBool]
+    intronic_count = int((~snpsInExonsBool).sum())
 
-    ## Get intergenic and intronic SNP numbers in Reference genome
-    snpsInGenesBool = refBases.locate_intersection_ranges(genes['start'], genes['end'])[0] # Locate genic snps
-    RefIntergenicSNPs = refBases[~snpsInGenesBool]                 # get complement of genic snps - intergenic
-    RefGenicSNPs = refBases[snpsInGenesBool]             
-    snpsInExonsBool = RefGenicSNPs.locate_intersection_ranges(exons['start'], exons['end'])[0]
-    RefExonicSNPs = RefGenicSNPs[snpsInExonsBool]
-    RefIntronicSNPs = RefGenicSNPs[~snpsInExonsBool]
-    
+    ## Compute exact reference-genome coverage lengths from merged intervals
+    gene_starts = genes['start'].to_numpy(dtype=np.int64)
+    gene_ends = genes['end'].to_numpy(dtype=np.int64)
+    exon_starts = exons['start'].to_numpy(dtype=np.int64)
+    exon_ends = exons['end'].to_numpy(dtype=np.int64)
+
+    ref_genic_len = _interval_length(gene_starts, gene_ends)
+    ref_intergenic_len = ref_len - ref_genic_len
+    ref_genic_exon_len = _interval_intersection_length(gene_starts, gene_ends, exon_starts, exon_ends)
+    ref_intronic_len = ref_genic_len - ref_genic_exon_len
+
     RefDict = {}
     SamplesDict = {}
-    for feature in ['chromosome', 'gene', 'exon', 'intron', 'three_prime_UTR', 'five_prime_UTR']:
-                RefDict[feature] = get_snps_in_type(gff, refBases, feature, verbose=False)
-                SamplesDict[feature] = get_snps_in_type(gff, pos, feature, verbose=False)
-    
-    RefDict['intergenic'] = [RefIntergenicSNPs.shape[0], refBases.shape[0], RefIntergenicSNPs.shape[0]/refBases.shape[0]]
-    SamplesDict['intergenic'] = [intergenicSNPs.shape[0], pos.shape[0], intergenicSNPs.shape[0]/pos.shape[0]]
-    RefDict['intron'] = [RefIntronicSNPs.shape[0], refBases.shape[0], RefIntronicSNPs.shape[0]/refBases.shape[0]]
-    SamplesDict['intron'] = [intronicSNPs.shape[0], pos.shape[0], intronicSNPs.shape[0]/pos.shape[0]]
-    
-    ref = pd.DataFrame.from_dict(RefDict).T.rename(columns={2:'ReferenceGenomeProportion'})[['ReferenceGenomeProportion']]
-    res = pd.DataFrame.from_dict(SamplesDict).T.rename(columns={0:'called', 1:'total', 2:'proportion'})
+    for feature in ['chromosome', 'gene', 'exon', 'three_prime_UTR', 'five_prime_UTR']:
+        gf = type_groups.get(feature)
+        if gf is None or gf.empty:
+            ref_called = 0
+            samp_called = 0
+        else:
+            ref_called = _interval_length(
+                gf['start'].to_numpy(dtype=np.int64),
+                gf['end'].to_numpy(dtype=np.int64),
+            )
+            samp_called = pos.intersect_ranges(gf['start'], gf['end']).shape[0]
+        RefDict[feature] = (ref_called, ref_len, ref_called / ref_len)
+        SamplesDict[feature] = (samp_called, n_pos, samp_called / n_pos)
+
+    RefDict['intergenic'] = [ref_intergenic_len, ref_len, ref_intergenic_len / ref_len]
+    SamplesDict['intergenic'] = [intergenic_count, n_pos, intergenic_count / n_pos]
+    RefDict['intron'] = [ref_intronic_len, ref_len, ref_intronic_len / ref_len]
+    SamplesDict['intron'] = [intronic_count, n_pos, intronic_count / n_pos]
+
+    feature_order = ['chromosome', 'gene', 'exon', 'intron', 'three_prime_UTR', 'five_prime_UTR', 'intergenic']
+    ref = pd.DataFrame.from_dict(RefDict).T.loc[feature_order].rename(columns={2: 'ReferenceGenomeProportion'})[['ReferenceGenomeProportion']]
+    res = pd.DataFrame.from_dict(SamplesDict).T.loc[feature_order].rename(columns={0: 'called', 1: 'total', 2: 'proportion'})
     res[['total', 'called']] = res[['total', 'called']].astype(int)
     ref = ref.merge(res, left_index=True, right_index=True)
     return(ref)

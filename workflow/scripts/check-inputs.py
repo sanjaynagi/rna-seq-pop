@@ -16,8 +16,6 @@ import os
 import pandas as pd
 import numpy as np
 import rnaseqpoptools as rnaseqpop
-import re
-import allel
 
 # Read in parameters 
 metadata = rnaseqpop.load_metadata(snakemake.params['metadata'])
@@ -26,13 +24,13 @@ gffpath = snakemake.params['gffpath']
 contigs = snakemake.params['contigs']
 autofastq = snakemake.params['fastq']
 
-## Read fasta file and grep chromosome names, check if they match config
-file = open(ref, "r")
-refchroms = []
-for line in file:
-    if re.search(">", line):
-        refchroms.append(line.split()[0].replace(">", ""))
-assert (np.isin(contigs, refchroms)).all(), f"Not all chromosome names specified in config.yaml are found in the reference fasta file ({ref})"
+## Read fasta file and collect chromosome names, check if they match config
+refchroms = set()
+with open(ref, "r") as file:
+    for line in file:
+        if line.startswith(">"):
+            refchroms.add(line[1:].split()[0])
+assert (np.isin(contigs, list(refchroms))).all(), f"Not all chromosome names specified in config.yaml are found in the reference fasta file ({ref})"
 
 
 # Check that the contrasts specified in config.yaml are all in the treatment column
@@ -59,6 +57,11 @@ colnames = ['GeneID', 'TranscriptID', 'GeneDescription', 'GeneName']
 assert (gene_names.columns.isin(colnames)).all(), f"Column names of gene_names.tsv should be {colnames}"
 
 
-# Check that the chromosomes are present in the gff file 
-gff = allel.gff3_to_dataframe(gffpath)
-assert np.isin(contigs, gff.seqid).all(), f"All provided chromosome names ({contigs}) are not present in the reference GFF file"
+# Check that the chromosomes are present in the gff file (read only seqid column)
+gff_seqids = set()
+with open(gffpath, "r") as gff_file:
+    for line in gff_file:
+        if not line or line.startswith("#"):
+            continue
+        gff_seqids.add(line.split("\t", 1)[0])
+assert np.isin(contigs, list(gff_seqids)).all(), f"All provided chromosome names ({contigs}) are not present in the reference GFF file"

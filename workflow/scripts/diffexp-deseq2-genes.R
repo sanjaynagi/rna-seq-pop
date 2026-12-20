@@ -65,7 +65,7 @@ vst_pca = function(counts, samples, colourvar, name="PCA", st="", comparison="")
   vsd = varianceStabilizingTransformation(dds)
   normcounts = counts(dds, normalized=TRUE)
   vstcounts = assay(vsd)
-  vstcounts = vstcounts[order(apply(vstcounts,1,sum),decreasing=TRUE),]
+  vstcounts = vstcounts[order(rowSums(vstcounts), decreasing=TRUE),]
   
   #### write pca of samples to pdf
   pca2 = prcomp(t(vstcounts),center=TRUE)
@@ -132,12 +132,11 @@ for (sample in metadata$sampleID){
   df[[sample]]= fread(glue("results/counts/{sample}/abundance.tsv"), sep = "\t")
 }
 
-counts = data.frame('TranscriptID' = df[[1]]$target_id)
-# Get read counts for each gene and fill table
-for (sample in metadata$sampleID){
-  reads = df[[sample]]$est_counts
-  counts = cbind(counts, reads)
-}
+counts = data.frame(
+  TranscriptID = df[[1]]$target_id,
+  do.call(cbind, lapply(metadata$sampleID, function(sample) df[[sample]]$est_counts)),
+  check.names = FALSE
+)
 
 # Rename columns
 colnames(counts) = c("TranscriptID", metadata$sampleID)
@@ -229,6 +228,8 @@ if ("strain" %in% colnames(metadata)){
 results_list = list()
 names_list = list()
 ngenes_list = list()
+# Run Wald test once on the full DESeq dataset rather than repeating per contrast
+cds = nbinomWaldTest(dds)
 ######### subset data and run DESeq for each combo we need, store in xlsx ########
 for (cont in contrasts){
   control = str_split(cont, "_")[[1]][1] # get first of string, which is control 
@@ -246,7 +247,6 @@ for (cont in contrasts){
   
   # perform DE with each comparison, using DESeq dataset (dds) from whole library
   cat("\n", glue("--- Running DESeq2 differential expression analysis on {cont} ---"), "\n")
-  cds = nbinomWaldTest(dds)
   results = results(cds, contrast = c("treatment", case, control)) %>% as.data.frame() 
   results = results[order(results$padj),] #order by pvalue 
   results = results %>% rownames_to_column("GeneID") %>% dplyr::mutate("FC" = (2^log2FoldChange))
@@ -308,16 +308,17 @@ saveWorkbook(wb,file=snakemake@output[['xlsx']], overwrite = TRUE)
 
 ### Get kallisto statistics ###
 
-totalReads = c()
-totalAligned = c()
+n_samples = length(metadata$sampleID)
+totalReads = numeric(n_samples)
+totalAligned = numeric(n_samples)
 
 # open kallisto json info and store stats, save to file 
-for (sample in metadata$sampleID){
+for (idx in seq_len(n_samples)){
+  sample = metadata$sampleID[[idx]]
   run = fromJSON(glue("results/counts/{sample}/run_info.json"), flatten=TRUE)
   
-  totalReads = c(totalReads, run$n_processed)
-  totalAligned = c(totalAligned, run$n_pseudoaligned)
-  
+  totalReads[[idx]] = run$n_processed
+  totalAligned[[idx]] = run$n_pseudoaligned
 }
 
 df = data.frame("sample" = c(metadata$sampleID, "Total"),

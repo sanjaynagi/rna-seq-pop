@@ -60,10 +60,9 @@ rule snpeff:
         "../envs/snpeff.yaml"
     params:
         db=config["reference"]["snpeff"]['dbname'] if not config['reference']['snpeff']['customdb'] else "mysnpeffdb",
-        prefix=lambda w, output: os.path.splitext(output[0])[0],
         dataDir=lambda x: wkdir + "/resources/reference/",
+    threads: 4
     shell:
         """
-        snpEff eff {params.db} -dataDir {params.dataDir} -configOption mysnpeffdb.genome=mysnpeffdb -csvStats {output.csvStats} {input.calls} > {params.prefix} 2> {log}
-        bgzip {params.prefix}
+        (snpEff eff {params.db} -dataDir {params.dataDir} -configOption mysnpeffdb.genome=mysnpeffdb -csvStats {output.csvStats} {input.calls} | bgzip -@ {threads} -c > {output.calls}) 2> {log}
         """

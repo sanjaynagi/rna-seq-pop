@@ -110,30 +110,22 @@ rule create_dict:
         "v4.3.0/bio/picard/createsequencedictionary"
 
 
-rule bgzip:
+rule bgzip_and_tabix:
     input:
         vcf="results/variantAnalysis/vcfs/haplotypecaller/{contig}/{sample}.g.vcf",
     output:
-        tbi="results/variantAnalysis/vcfs/haplotypecaller/{contig}/{sample}.g.vcf.gz",
-    params:
-        extra="", # optional
-    threads: 1
-    log:
-        "logs/gatk/bgzip/{contig}.{sample}.log",
-    wrapper:
-        "v4.3.0-25-g7d3aa9d/bio/bgzip"
-
-rule tabix:
-    input:
-        vcf="results/variantAnalysis/vcfs/haplotypecaller/{contig}/{sample}.g.vcf.gz",
-    output:
+        vcf_gz="results/variantAnalysis/vcfs/haplotypecaller/{contig}/{sample}.g.vcf.gz",
         tbi="results/variantAnalysis/vcfs/haplotypecaller/{contig}/{sample}.g.vcf.gz.tbi",
+    conda:
+        "../envs/snpeff.yaml"
+    threads: 4
     log:
-        "logs/gatk/tabix/{contig}.{sample}.log",
-    params:
-        "-p vcf",
-    wrapper:
-        "v4.3.0/bio/tabix/index"
+        "logs/gatk/bgzip_tabix/{contig}.{sample}.log",
+    shell:
+        """
+        bgzip -@ {threads} -c {input.vcf} > {output.vcf_gz} 2> {log}
+        tabix -p vcf {output.vcf_gz} 2>> {log}
+        """
 
 rule combine_calls:
     input:

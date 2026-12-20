@@ -44,7 +44,6 @@ rule bam_stats:
     """
     input:
         bam="results/alignments/{sample}.star.bam" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam",
-        idx="results/alignments/{sample}.star.bam.bai" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam.bai",
     output:
         stats="results/qc/alignments/{sample}.flagstat",
     log:
@@ -59,7 +58,6 @@ rule coverage:
     """
     input:
         bam="results/alignments/{sample}.star.bam" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam",
-        idx="results/alignments/{sample}.star.bam.bai" if config['pipeline'] == 'parabricks' else "results/alignments/{sample}.hisat2.bam.bai",
     output:
         "results/qc/coverage/{sample}.mosdepth.summary.txt",
     log:
@@ -68,7 +66,7 @@ rule coverage:
         "../envs/depth.yaml"
     params:
         prefix=lambda w, output: output[0].split(os.extsep)[0],
-    threads: 8
+    threads: 4
     shell:
         "mosdepth --threads {threads} --fast-mode {params.prefix} {input.bam} 2> {log}"
 

@@ -17,50 +17,54 @@ class parseString(object):
         self.process()
         
     def process(self):
-        # remove end of read character
-        self.string = self.string.replace('$','')
-        while self.string != '':
-            if self.string[0] == '^':
-                # skip two characters when encountering '^' as it indicates
-                # a read start mark and the read mapping quality
-                self.string = self.string[2:]
-            elif self.string[0] == '*':
-                self.types['*'] += 1
-                # skip to next character
-                self.string = self.string[1:]
-            
-            elif self.string[0] in ['.',',']:
-                if (len(self.string)== 1) or (self.string[1] not in ['+','-']):
-                    # a reference base
-                    self.types[self.ref] += 1
-                    self.string = self.string[1:]
-                elif self.string[1] == '+': 
-                    j = 2
-                    while j < len(self.string) and self.string[j].isdigit():
+        # remove end of read character and iterate with an index pointer in O(D) time
+        s = self.string.replace('$', '')
+        n = len(s)
+        ref = self.ref
+        types = self.types
+        ref_count = 0
+        star_count = 0
+        ins_list = types['+']
+        del_list = types['-']
+        x_list = types['X']
+
+        i = 0
+        while i < n:
+            ch = s[i]
+            if ch == '^':
+                # skip read start mark and mapping quality character
+                i += 2
+            elif ch == '*':
+                star_count += 1
+                i += 1
+            elif ch == '.' or ch == ',':
+                if i + 1 == n or (s[i + 1] != '+' and s[i + 1] != '-'):
+                    ref_count += 1
+                    i += 1
+                elif s[i + 1] == '+':
+                    j = i + 2
+                    while j < n and s[j].isdigit():
                         j += 1
-                    insertionLength = int(self.string[2:j])
-                    insertionSeq = self.string[j:j + insertionLength]
-                    self.types['+'].append(insertionSeq)
-                    self.string = self.string[j + insertionLength:]
-                elif self.string[1] == '-':
-                    j = 2
-                    while j < len(self.string) and self.string[j].isdigit():
+                    indel_len = int(s[i + 2:j])
+                    ins_list.append(s[j:j + indel_len])
+                    i = j + indel_len
+                else:
+                    j = i + 2
+                    while j < n and s[j].isdigit():
                         j += 1
-                    deletionLength = int(self.string[2:j])
-                    deletionSeq = self.string[j:j + deletionLength]
-                    self.types['-'].append(deletionSeq)
-                    self.string = self.string[j + deletionLength:]
-                    
-            elif self.string[0] in ('A', 'C', 'G', 'T') and\
-                 ((len(self.string)==1) or (self.string[1] not in ['-','+'])):
-                # one of the four bases
-                self.types[self.string[0]] += 1
-                self.string = self.string[1:]
+                    indel_len = int(s[i + 2:j])
+                    del_list.append(s[j:j + indel_len])
+                    i = j + indel_len
+            elif ch in ('A', 'C', 'G', 'T') and (i + 1 == n or (s[i + 1] != '-' and s[i + 1] != '+')):
+                types[ch] += 1
+                i += 1
             else:
-                # unrecognized character
-                # or a read that reports a substitition followed by an insertion/deletion
-                self.types['X'].append(self.string[0])
-                self.string = self.string[1:]
+                # unrecognized character or substitution followed by indel
+                x_list.append(ch)
+                i += 1
+
+        types[ref] += ref_count
+        types['*'] = star_count
         return
     def __repr__(self):
         types = self.types
